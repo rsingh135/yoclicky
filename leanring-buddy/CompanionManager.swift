@@ -145,6 +145,16 @@ final class CompanionManager: ObservableObject {
         textChatMessages[pendingIndex].isPending = isPending
         textChatMessages[pendingIndex].isError = isError
     }
+
+    /// Stops the "thinking…" state of replies whose request was cancelled, keeping
+    /// whatever text had already streamed in.
+    private func markPendingTextChatRepliesAsCancelled() {
+        for index in textChatMessages.indices where textChatMessages[index].isPending {
+            textChatMessages[index].isPending = false
+            if textChatMessages[index].text.isEmpty { textChatMessages[index].text = "(cancelled)" }
+        }
+    }
+
     private var voiceStateCancellable: AnyCancellable?
     private var audioPowerCancellable: AnyCancellable?
     private var accessibilityCheckTimer: Timer?
@@ -515,6 +525,7 @@ final class CompanionManager: ObservableObject {
             ttsClient.stopPlayback()
             if !isDictation {
                 currentResponseTask?.cancel()
+                markPendingTextChatRepliesAsCancelled()
                 clearDetectedElementLocation()
             }
 
@@ -636,7 +647,8 @@ final class CompanionManager: ObservableObject {
         question: String,
         documentApplication: NSRunningApplication?,
         useCavemanMode: Bool,
-        isFromTextChat: Bool
+        isFromTextChat: Bool,
+        isReplyShownAsText: Bool
     ) async -> String {
         var contextBlocks: [String] = []
 
@@ -692,9 +704,14 @@ final class CompanionManager: ObservableObject {
         }
 
         // Kept here rather than in the system prompt, so voice and chat share one warm process.
-        let replyChannelNote = isFromTextChat
-            ? "they typed this in the chat window, so your reply is shown as text, not spoken (still no markdown)"
-            : "they said this out loud, so your reply will be spoken"
+        let replyChannelNote: String
+        if isFromTextChat {
+            replyChannelNote = "they typed this in the chat window, so your reply is shown as text, not spoken (still no markdown)"
+        } else if isReplyShownAsText {
+            replyChannelNote = "they said this out loud, but your reply is shown as text in the chat window, not spoken. write symbols, units and short code the normal written way instead of spelling them out as words (still no markdown)"
+        } else {
+            replyChannelNote = "they said this out loud, so your reply will be spoken"
+        }
         return contextBlocks.joined(separator: "\n\n") + "\n\n(\(replyChannelNote))\nthe user's question: \(question)"
     }
 
@@ -719,13 +736,24 @@ final class CompanionManager: ObservableObject {
         currentResponseTask?.cancel()
         ttsClient.stopPlayback()
 
-        if isFromTextChat {
+        // With Settings > Voice > Speak replies off, a voice question is answered in
+        // the chat window too, streamed as text instead of being read aloud.
+        let isReplyShownAsText = isFromTextChat || !ClickySettings.speakReplies
+
+        if isReplyShownAsText {
             // A newer message supersedes any reply still pending from a cancelled request
-            for index in textChatMessages.indices where textChatMessages[index].isPending {
-                textChatMessages[index].isPending = false
-                if textChatMessages[index].text.isEmpty { textChatMessages[index].text = "(cancelled)" }
+            markPendingTextChatRepliesAsCancelled()
+            if !isFromTextChat {
+                // A typed message is already in the chat; a spoken one is added here.
+                textChatMessages.append(TextChatMessage(role: .user, text: transcript))
+                if !textChatWindowManager.isVisible {
+                    textChatWindowManager.showWithoutTakingFocus(companionManager: self)
+                }
             }
             textChatMessages.append(TextChatMessage(role: .assistant, text: "", isPending: true))
+        }
+
+        if isFromTextChat {
 
             // Bring the cursor back transiently so it can point at things
             transientHideTask?.cancel()
@@ -813,7 +841,8 @@ final class CompanionManager: ObservableObject {
                     question: transcript,
                     documentApplication: frontmostApplicationTracker.lastExternalApplication,
                     useCavemanMode: useCavemanMode,
-                    isFromTextChat: isFromTextChat
+                    isFromTextChat: isFromTextChat,
+                    isReplyShownAsText: isReplyShownAsText
                 )
                 guard !Task.isCancelled else { return }
 
@@ -823,9 +852,9 @@ final class CompanionManager: ObservableObject {
                     conversationHistory: historyForAPI,
                     userPrompt: userPromptWithContext,
                     onTextChunk: { [weak self] accumulatedText in
-                        // Voice: no streaming text display — spinner stays until TTS plays.
-                        // Text chat: stream the reply into the chat window.
-                        guard isFromTextChat else { return }
+                        // Spoken reply: no streaming text display — spinner stays until TTS plays.
+                        // Text reply: stream it into the chat window.
+                        guard isReplyShownAsText else { return }
                         self?.updatePendingTextChatReply(text: accumulatedText, isPending: true)
                     }
                 )
@@ -912,17 +941,8 @@ final class CompanionManager: ObservableObject {
                 print("🧠 Conversation history: \(conversationHistory.count) exchanges")
 
 
-                let isSpokenReplyOff = !isFromTextChat && !ClickySettings.speakReplies
-                if isFromTextChat {
+                if isReplyShownAsText {
                     updatePendingTextChatReply(text: spokenText, isPending: false)
-                    ClickySound.replyReceived.play()
-                } else if isSpokenReplyOff {
-                    // Settings > Voice > Speak replies is off: show the exchange in the chat window instead.
-                    textChatMessages.append(TextChatMessage(role: .user, text: transcript))
-                    textChatMessages.append(TextChatMessage(role: .assistant, text: spokenText))
-                    if !textChatWindowManager.isVisible {
-                        textChatWindowManager.show(companionManager: self)
-                    }
                     ClickySound.replyReceived.play()
                 } else if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     do {
@@ -938,8 +958,9 @@ final class CompanionManager: ObservableObject {
                 // User spoke again — response was interrupted
             } catch {
                 print("⚠️ Companion response error: \(error)")
-                if isFromTextChat {
+                if isReplyShownAsText {
                     updatePendingTextChatReply(text: error.localizedDescription, isPending: false, isError: true)
+                    ClickySound.replyReceived.play()
                 } else if let claudeCodeError = error as? ClaudeCodeError {
                     speakErrorFallback(claudeCodeError.spokenDescription)
                 } else {

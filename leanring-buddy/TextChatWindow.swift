@@ -47,6 +47,19 @@ final class TextChatWindowManager {
     }
 
     func show(companionManager: CompanionManager) {
+        let chatPanel = positionedPanel(companionManager: companionManager)
+        NSApp.activate(ignoringOtherApps: true)
+        chatPanel.makeKeyAndOrderFront(nil)
+    }
+
+    /// Shows the chat for a voice answer without activating YoClicky, so the app
+    /// the user is working in keeps keyboard focus while they read the reply.
+    func showWithoutTakingFocus(companionManager: CompanionManager) {
+        let chatPanel = positionedPanel(companionManager: companionManager)
+        chatPanel.orderFrontRegardless()
+    }
+
+    private func positionedPanel(companionManager: CompanionManager) -> NSPanel {
         let chatPanel = panel ?? makePanel(companionManager: companionManager)
         panel = chatPanel
 
@@ -61,8 +74,7 @@ final class TextChatWindowManager {
             ))
         }
 
-        NSApp.activate(ignoringOtherApps: true)
-        chatPanel.makeKeyAndOrderFront(nil)
+        return chatPanel
     }
 
     func hide() {

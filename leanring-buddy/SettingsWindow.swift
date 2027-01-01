@@ -249,7 +249,7 @@ struct SettingsView: View {
     @AppStorage(ClickySettings.languageKey) private var languageRawValue = AssistantLanguage.system.rawValue
     @AppStorage(ClickySettings.ttsVoiceIdentifierKey) private var ttsVoiceIdentifier = ""
     @AppStorage(ClickySettings.speechRateKey) private var speechRate = ClickySettings.defaultSpeechRate
-    @AppStorage(ClickySettings.speakRepliesKey) private var speakReplies = true
+    @AppStorage(ClickySettings.speakRepliesKey) private var speakReplies = ClickySettings.defaultSpeakReplies
     @AppStorage(ClickySettings.onDeviceRecognitionKey) private var onDeviceRecognitionOnly = true
     @AppStorage(ClickySettings.soundsEnabledKey) private var soundsEnabled = true
     @AppStorage(ClickySettings.customInstructionsKey) private var customInstructions = ""

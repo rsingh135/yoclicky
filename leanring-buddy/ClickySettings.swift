@@ -328,8 +328,12 @@ extension ClickySettings {
         UserDefaults.standard.object(forKey: speechRateKey) as? Double ?? defaultSpeechRate
     }
 
+    /// Off by default in this fork: voice answers are shown as text in the chat
+    /// window with a notification sound, instead of being read aloud.
+    static let defaultSpeakReplies = false
+
     static var speakReplies: Bool {
-        UserDefaults.standard.object(forKey: speakRepliesKey) as? Bool ?? true
+        UserDefaults.standard.object(forKey: speakRepliesKey) as? Bool ?? defaultSpeakReplies
     }
 
     static var onDeviceRecognitionOnly: Bool {
