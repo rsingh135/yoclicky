@@ -27,6 +27,8 @@ https://github.com/user-attachments/assets/74c5427b-ddbb-4436-b680-4bc5aa3d568c
 
 ---
 
+> **Personal fork.** This repository is [rsingh135](https://github.com/rsingh135)'s personal fork of [YoClicky](https://github.com/mekanikal-ch/yoclicky) by Théotime, which is itself based on [Clicky](https://github.com/farzaa/clicky) by Farza. All credit for the app goes to them; changes here are tuned for one person's Mac. For the official app, releases and issues, use the [original YoClicky repository](https://github.com/mekanikal-ch/yoclicky).
+
 ## What it is
 
 YoClicky is a free, open-source take on [Clicky / HeyClicky](https://www.heyclicky.com/). Hold a shortcut, ask a question out loud, and a small cursor next to yours answers, then flies over to the button, menu or line of code it's talking about.
@@ -144,7 +146,8 @@ scripts/build-dmg.sh                                        # builds dist/YoClic
 ## Credits
 
 - Based on [Clicky](https://github.com/farzaa/clicky) by [Farza](https://x.com/FarzaTV), released under the MIT license. Thank you for open-sourcing it.
-- YoClicky changes: Claude Code backend, macOS voices and speech, text chat, dictation, document reading, memory, settings, Liquid Glass UI.
+- [YoClicky](https://github.com/mekanikal-ch/yoclicky) by Théotime, released under the MIT license: Claude Code backend, macOS voices and speech, text chat, dictation, document reading, memory, settings, Liquid Glass UI. This fork starts from YoClicky 1.1.1 (commit `6af630d`).
+- This fork: personal changes for local use by [rsingh135](https://github.com/rsingh135).
 
 ## License
 
