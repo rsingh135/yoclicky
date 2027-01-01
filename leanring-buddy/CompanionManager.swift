@@ -122,6 +122,7 @@ final class CompanionManager: ObservableObject {
 
     func clearTextChat() {
         currentResponseTask?.cancel()
+        stopAllBackgroundTasks()
         textChatMessages = []
         conversationHistory = []
     }
@@ -136,7 +137,10 @@ final class CompanionManager: ObservableObject {
 
     /// Updates the in-progress assistant reply in the chat, hiding any partial [POINT...] tag.
     private func updatePendingTextChatReply(text: String, isPending: Bool, isError: Bool = false) {
-        guard let pendingIndex = textChatMessages.lastIndex(where: { $0.role == .assistant && $0.isPending }) else { return }
+        // A running background task has its own pending message, updated separately.
+        guard let pendingIndex = textChatMessages.lastIndex(where: {
+            $0.role == .assistant && $0.isPending && $0.backgroundTaskIdentifier == nil
+        }) else { return }
         // Hide [REMEMBER: ...] and [POINT...] tags, including half-streamed ones.
         var visibleText = MemoryStore.extractRememberTags(from: text).cleanedText
         visibleText = visibleText.components(separatedBy: "[POINT").first ?? visibleText
@@ -149,9 +153,214 @@ final class CompanionManager: ObservableObject {
     /// Stops the "thinking…" state of replies whose request was cancelled, keeping
     /// whatever text had already streamed in.
     private func markPendingTextChatRepliesAsCancelled() {
-        for index in textChatMessages.indices where textChatMessages[index].isPending {
+        for index in textChatMessages.indices
+        where textChatMessages[index].isPending && textChatMessages[index].backgroundTaskIdentifier == nil {
             textChatMessages[index].isPending = false
             if textChatMessages[index].text.isEmpty { textChatMessages[index].text = "(cancelled)" }
+        }
+    }
+
+    // MARK: - Background Tasks
+
+    /// Hand-offs Claude is still working on, by the identifier of their chat message.
+    private var runningBackgroundTasks: [UUID: Task<Void, Never>] = [:]
+    private let backgroundTaskNotifier = BackgroundTaskNotifier()
+
+    /// Hands a request like "research…" to Claude to work on alone with web
+    /// search and read-only file access, and returns right away. The report
+    /// replaces the "on it" message in the chat when it's done.
+    private func startBackgroundTask(taskRequest: String, isFromTextChat: Bool) {
+        let backgroundTaskIdentifier = UUID()
+        backgroundTaskNotifier.requestPermissionIfNeeded()
+
+        if !isFromTextChat {
+            // A typed request is already in the chat; a spoken one is added here.
+            textChatMessages.append(TextChatMessage(role: .user, text: taskRequest))
+            if !textChatWindowManager.isVisible {
+                textChatWindowManager.showWithoutTakingFocus(companionManager: self)
+            }
+            ClickySound.messageSent.play()
+        }
+        textChatMessages.append(TextChatMessage(
+            role: .assistant,
+            text: BackgroundTaskProgress.startedText,
+            isPending: true,
+            backgroundTaskIdentifier: backgroundTaskIdentifier
+        ))
+        voiceState = .idle
+        scheduleTransientHideIfNeeded()
+
+        // Remember which app the request was about now: the user is about to move on.
+        let documentApplication = frontmostApplicationTracker.lastExternalApplication
+        print("🗂️ Background task started: \(taskRequest)")
+
+        runningBackgroundTasks[backgroundTaskIdentifier] = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let reportText = try await self.runBackgroundTask(
+                    taskRequest: taskRequest,
+                    backgroundTaskIdentifier: backgroundTaskIdentifier,
+                    documentApplication: documentApplication,
+                    isFromTextChat: isFromTextChat
+                )
+                self.finishBackgroundTask(
+                    backgroundTaskIdentifier: backgroundTaskIdentifier,
+                    taskRequest: taskRequest,
+                    reportText: reportText,
+                    didFail: false
+                )
+            } catch {
+                if error is CancellationError || Task.isCancelled {
+                    print("🗂️ Background task stopped: \(taskRequest)")
+                    self.updateBackgroundTaskMessage(
+                        backgroundTaskIdentifier: backgroundTaskIdentifier,
+                        text: BackgroundTaskProgress.stoppedText,
+                        isPending: false
+                    )
+                    self.runningBackgroundTasks[backgroundTaskIdentifier] = nil
+                } else {
+                    print("⚠️ Background task error: \(error)")
+                    self.finishBackgroundTask(
+                        backgroundTaskIdentifier: backgroundTaskIdentifier,
+                        taskRequest: taskRequest,
+                        reportText: error.localizedDescription,
+                        didFail: true
+                    )
+                }
+            }
+        }
+    }
+
+    /// Captures what the user was looking at, then lets Claude research until it has a report.
+    private func runBackgroundTask(
+        taskRequest: String,
+        backgroundTaskIdentifier: UUID,
+        documentApplication: NSRunningApplication?,
+        isFromTextChat: Bool
+    ) async throws -> String {
+        let researchPlan = ResponsePlan(
+            route: .deepDive,
+            modelAlias: BackgroundTaskPrompt.modelAlias(selectedModelID: selectedModel),
+            effort: BackgroundTaskPrompt.effort
+        )
+
+        // The task is often about what's on screen ("research this library"). A failed
+        // capture shouldn't stop the research, so it just goes without screenshots.
+        var labeledImages: [(data: Data, label: String)] = []
+        let screenshotMode = ClickySettings.screenshotMode
+        if screenshotMode != .none {
+            let screenCaptures = (try? await CompanionScreenCaptureUtility.captureAllScreensAsJPEG(
+                maxDimension: researchPlan.screenshotMaxLongEdge(useCavemanMode: false),
+                maxVisualTokens: researchPlan.maxVisualTokensPerImage,
+                onlyCursorScreen: screenshotMode == .cursorScreen
+            )) ?? []
+            labeledImages = screenCaptures.map { capture in (data: capture.imageData, label: capture.label) }
+        }
+
+        let userPromptWithContext = await Self.userPromptWithContext(
+            question: taskRequest,
+            documentApplication: documentApplication,
+            useCavemanMode: false,
+            replyChannel: .backgroundTaskReport(wasTyped: isFromTextChat)
+        )
+        try Task.checkCancellation()
+
+        let historyForAPI = conversationHistory.suffix(ClickySettings.historyLength).map { entry in
+            (userPlaceholder: entry.userTranscript, assistantResponse: entry.assistantResponse)
+        }
+        let readableFolderPaths = BackgroundTaskFolders.existingReadableFolderPaths
+
+        let researchClient = ClaudeCodeCLI(model: researchPlan.modelAlias, effort: researchPlan.effort)
+        researchClient.toolAccess = .webAndReadOnlyFiles(readableFolderPaths: readableFolderPaths)
+        researchClient.inactivityTimeoutSeconds = BackgroundTaskPrompt.inactivityTimeoutSeconds
+
+        let (reportText, _) = try await researchClient.analyzeImageStreaming(
+            images: labeledImages,
+            systemPrompt: BackgroundTaskPrompt.systemPrompt(readableFolderPaths: readableFolderPaths),
+            conversationHistory: historyForAPI,
+            userPrompt: userPromptWithContext,
+            // The text between tool calls is Claude thinking out loud; only the final report is shown.
+            onTextChunk: { _ in },
+            onToolUse: { [weak self] toolUse in
+                let currentStepDescription = BackgroundTaskProgress.stepDescription(for: toolUse)
+                print("🗂️ Background task: \(currentStepDescription)")
+                self?.updateBackgroundTaskMessage(
+                    backgroundTaskIdentifier: backgroundTaskIdentifier,
+                    text: BackgroundTaskProgress.runningText(currentStepDescription: currentStepDescription),
+                    isPending: true
+                )
+            }
+        )
+        return reportText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Puts the report (or the error) in the chat and tells the user it's ready.
+    private func finishBackgroundTask(
+        backgroundTaskIdentifier: UUID,
+        taskRequest: String,
+        reportText: String,
+        didFail: Bool
+    ) {
+        runningBackgroundTasks[backgroundTaskIdentifier] = nil
+        // The chat was cleared while the task ran: the user no longer wants the result.
+        guard textChatMessages.contains(where: { $0.backgroundTaskIdentifier == backgroundTaskIdentifier }) else { return }
+
+        updateBackgroundTaskMessage(
+            backgroundTaskIdentifier: backgroundTaskIdentifier,
+            text: reportText,
+            isPending: false,
+            isError: didFail
+        )
+        if !didFail {
+            // So follow-up questions ("tell me more about the second one") have the report.
+            appendToConversationHistory(userTranscript: taskRequest, assistantResponse: reportText)
+        }
+        print("🗂️ Background task \(didFail ? "failed" : "finished"): \(taskRequest)")
+
+        if !textChatWindowManager.isVisible {
+            textChatWindowManager.showWithoutTakingFocus(companionManager: self)
+        }
+        ClickySound.replyReceived.play()
+        backgroundTaskNotifier.notifyTaskFinished(taskRequest: taskRequest, reportText: reportText, didFail: didFail)
+    }
+
+    private func updateBackgroundTaskMessage(
+        backgroundTaskIdentifier: UUID,
+        text: String,
+        isPending: Bool,
+        isError: Bool = false
+    ) {
+        guard let messageIndex = textChatMessages.firstIndex(where: {
+            $0.backgroundTaskIdentifier == backgroundTaskIdentifier
+        }) else { return }
+        textChatMessages[messageIndex].text = text
+        textChatMessages[messageIndex].isPending = isPending
+        textChatMessages[messageIndex].isError = isError
+    }
+
+    /// Stops one running hand-off (the Stop button under its chat message).
+    func stopBackgroundTask(backgroundTaskIdentifier: UUID) {
+        runningBackgroundTasks[backgroundTaskIdentifier]?.cancel()
+    }
+
+    private func stopAllBackgroundTasks() {
+        for runningBackgroundTask in runningBackgroundTasks.values {
+            runningBackgroundTask.cancel()
+        }
+        runningBackgroundTasks = [:]
+    }
+
+    /// Opens the chat when the user clicks a "task finished" notification.
+    private func showTextChatForFinishedBackgroundTask() {
+        textChatWindowManager.show(companionManager: self)
+    }
+
+    /// Adds an exchange to the history sent with later questions.
+    private func appendToConversationHistory(userTranscript: String, assistantResponse: String) {
+        conversationHistory.append((userTranscript: userTranscript, assistantResponse: assistantResponse))
+        // Keep only the last 10 exchanges to avoid unbounded context growth
+        if conversationHistory.count > 10 {
+            conversationHistory.removeFirst(conversationHistory.count - 10)
         }
     }
 
@@ -249,6 +458,10 @@ final class CompanionManager: ObservableObject {
         print("🔑 Clicky start — accessibility: \(hasAccessibilityPermission), screen: \(hasScreenRecordingPermission), mic: \(hasMicrophonePermission), screenContent: \(hasScreenContentPermission), onboarded: \(hasCompletedOnboarding)")
         startPermissionPolling()
         bindVoiceStateObservation()
+        backgroundTaskNotifier.onNotificationClicked = { [weak self] in
+            self?.showTextChatForFinishedBackgroundTask()
+        }
+        backgroundTaskNotifier.startListeningForClicks()
         bindAudioPowerLevel()
         bindShortcutTransitions()
         frontmostApplicationTracker.start()
@@ -310,6 +523,7 @@ final class CompanionManager: ObservableObject {
 
         currentResponseTask?.cancel()
         currentResponseTask = nil
+        stopAllBackgroundTasks()
         shortcutTransitionCancellable?.cancel()
         dictationShortcutCancellable?.cancel()
         doubleTapControlCancellable?.cancel()
@@ -647,8 +861,7 @@ final class CompanionManager: ObservableObject {
         question: String,
         documentApplication: NSRunningApplication?,
         useCavemanMode: Bool,
-        isFromTextChat: Bool,
-        isReplyShownAsText: Bool
+        replyChannel: ReplyChannel
     ) async -> String {
         var contextBlocks: [String] = []
 
@@ -705,14 +918,30 @@ final class CompanionManager: ObservableObject {
 
         // Kept here rather than in the system prompt, so voice and chat share one warm process.
         let replyChannelNote: String
-        if isFromTextChat {
+        var questionLabel = "the user's question"
+        switch replyChannel {
+        case .typedQuestionTextReply:
             replyChannelNote = "they typed this in the chat window, so your reply is shown as text, not spoken (still no markdown)"
-        } else if isReplyShownAsText {
+        case .spokenQuestionTextReply:
             replyChannelNote = "they said this out loud, but your reply is shown as text in the chat window, not spoken. write symbols, units and short code the normal written way instead of spelling them out as words (still no markdown)"
-        } else {
+        case .spokenQuestionSpokenReply:
             replyChannelNote = "they said this out loud, so your reply will be spoken"
+        case .backgroundTaskReport(let wasTyped):
+            replyChannelNote = (wasTyped ? "they typed this task in the chat window" : "they said this task out loud")
+                + ". any screenshot and the context above show what they were looking at when they handed it off"
+            questionLabel = "the task they handed off"
         }
-        return contextBlocks.joined(separator: "\n\n") + "\n\n(\(replyChannelNote))\nthe user's question: \(question)"
+        return contextBlocks.joined(separator: "\n\n") + "\n\n(\(replyChannelNote))\n\(questionLabel): \(question)"
+    }
+
+    /// How a request arrived and how its answer reaches the user.
+    enum ReplyChannel {
+        case spokenQuestionSpokenReply
+        /// Spoken with Settings > Voice > Speak replies off.
+        case spokenQuestionTextReply
+        case typedQuestionTextReply
+        /// A hand-off researched in the background (see BackgroundTasks.swift).
+        case backgroundTaskReport(wasTyped: Bool)
     }
 
     /// Token-saving variant of the companion prompt used in caveman mode.
@@ -735,6 +964,13 @@ final class CompanionManager: ObservableObject {
         pendingPrewarmTask?.cancel()
         currentResponseTask?.cancel()
         ttsClient.stopPlayback()
+
+        // "research…", "look into…", "…in the background": hand it off instead of answering now.
+        if ClickySettings.backgroundTasksEnabled && BackgroundTaskDetector.isBackgroundTaskRequest(transcript) {
+            markPendingTextChatRepliesAsCancelled()
+            startBackgroundTask(taskRequest: transcript, isFromTextChat: isFromTextChat)
+            return
+        }
 
         // With Settings > Voice > Speak replies off, a voice question is answered in
         // the chat window too, streamed as text instead of being read aloud.
@@ -841,8 +1077,9 @@ final class CompanionManager: ObservableObject {
                     question: transcript,
                     documentApplication: frontmostApplicationTracker.lastExternalApplication,
                     useCavemanMode: useCavemanMode,
-                    isFromTextChat: isFromTextChat,
-                    isReplyShownAsText: isReplyShownAsText
+                    replyChannel: isFromTextChat ? .typedQuestionTextReply
+                        : isReplyShownAsText ? .spokenQuestionTextReply
+                        : .spokenQuestionSpokenReply
                 )
                 guard !Task.isCancelled else { return }
 
@@ -928,15 +1165,7 @@ final class CompanionManager: ObservableObject {
 
                 // Save this exchange to conversation history (with the point tag
                 // stripped so it doesn't confuse future context)
-                conversationHistory.append((
-                    userTranscript: transcript,
-                    assistantResponse: spokenText
-                ))
-
-                // Keep only the last 10 exchanges to avoid unbounded context growth
-                if conversationHistory.count > 10 {
-                    conversationHistory.removeFirst(conversationHistory.count - 10)
-                }
+                appendToConversationHistory(userTranscript: transcript, assistantResponse: spokenText)
 
                 print("🧠 Conversation history: \(conversationHistory.count) exchanges")
 

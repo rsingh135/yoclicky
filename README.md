@@ -147,7 +147,9 @@ scripts/build-dmg.sh                                        # builds dist/YoClic
 
 - Based on [Clicky](https://github.com/farzaa/clicky) by [Farza](https://x.com/FarzaTV), released under the MIT license. Thank you for open-sourcing it.
 - [YoClicky](https://github.com/mekanikal-ch/yoclicky) by Théotime, released under the MIT license: Claude Code backend, macOS voices and speech, text chat, dictation, document reading, memory, settings, Liquid Glass UI. This fork starts from YoClicky 1.1.1 (commit `6af630d`).
-- This fork: personal changes for local use by [rsingh135](https://github.com/rsingh135).
+- This fork, personal changes for local use by [rsingh135](https://github.com/rsingh135):
+  - **Text-first replies.** Spoken questions are answered as text streamed into the chat window, with a sound when the answer is complete. Reading replies aloud is off by default (Settings → Voice).
+  - **Background tasks.** Say "research…", "look into…" or "…in the background" and Claude works on it alone with web search while you carry on, then posts the report in the chat with a sound and a macOS notification. It can read, but never change, files in folders you allow in Settings → AI, and it cannot run commands.
 
 ## License
 

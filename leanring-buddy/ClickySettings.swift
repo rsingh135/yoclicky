@@ -301,6 +301,19 @@ extension ClickySettings {
     static let documentReadingKey = "readOpenDocument"
     static let memoryEnabledKey = "memoryEnabled"
     static let appContextEnabledKey = "sendAppContext"
+    static let backgroundTasksEnabledKey = "backgroundTasksEnabled"
+    static let backgroundTaskReadableFolderPathsKey = "backgroundTaskReadableFolderPaths"
+
+    /// Whether hand-offs like "research…" run as background tasks (Settings > AI).
+    static var backgroundTasksEnabled: Bool {
+        UserDefaults.standard.object(forKey: backgroundTasksEnabledKey) as? Bool ?? true
+    }
+
+    /// Folders a background task may read, never change. Empty means web research only.
+    static var backgroundTaskReadableFolderPaths: [String] {
+        get { UserDefaults.standard.stringArray(forKey: backgroundTaskReadableFolderPathsKey) ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: backgroundTaskReadableFolderPathsKey) }
+    }
 
     static var documentReadingEnabled: Bool {
         UserDefaults.standard.object(forKey: documentReadingKey) as? Bool ?? true
@@ -363,6 +376,7 @@ extension ClickySettings {
         languageKey, ttsVoiceIdentifierKey, speechRateKey, speakRepliesKey, onDeviceRecognitionKey,
         soundsEnabledKey, customInstructionsKey, screenshotModeKey, historyLengthKey,
         dictationShortcutKey, documentReadingKey, memoryEnabledKey, appContextEnabledKey,
+        backgroundTasksEnabledKey, backgroundTaskReadableFolderPathsKey,
         "isCavemanMode", "selectedClaudeModel", AIProviderSettings.selectedProviderKey, "isClickyCursorEnabled"
     ]
 

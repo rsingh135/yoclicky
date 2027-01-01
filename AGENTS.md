@@ -11,7 +11,9 @@ There is no server: no API keys, no proxy, no analytics. Everything runs on the 
 ## Architecture
 
 - **Framework**: SwiftUI with AppKit bridging (`NSPanel`/`NSWindow` via `NSHostingView`) for the menu bar panel, overlay, chat and settings windows
-- **AI**: `ClaudeCodeCLI` runs `claude -p` with stream-json input/output, `--model <alias>` (`haiku`/`sonnet`/`opus`, always the newest of each family) and `--effort`, no tools, no settings/MCP, no session persistence. Up to two spare processes (one per model + effort) are pre-started (`ClaudeCodeProcessPool`) once speech has finished, so requests skip CLI startup. 60s inactivity timeout, one retry for transient errors, classified errors (`ClaudeCodeError`)
+- **AI**: `ClaudeCodeCLI` runs `claude -p` with stream-json input/output, `--model <alias>` (`haiku`/`sonnet`/`opus`, always the newest of each family) and `--effort`, no tools (except for background tasks, below), no settings/MCP, no session persistence. Up to two spare processes (one per model + effort) are pre-started (`ClaudeCodeProcessPool`) once speech has finished, so requests skip CLI startup. 60s inactivity timeout, one retry for transient errors, classified errors (`ClaudeCodeError`)
+- **Background tasks**: requests like "research…", "look into…" or "…in the background" (`BackgroundTaskDetector`) are handed to a separate `claude -p --restricted` process with only `WebSearch`, `WebFetch`, `Read`, `Glob` and `Grep`, confined to the folders chosen in Settings > AI (`ClaudeCodeToolAccess.webAndReadOnlyFiles`). It can never run commands or change files. Several can run at once and they are not cancelled by new questions. The report replaces the "on it" chat message, with a sound and a macOS notification
+- **Replies**: shown as text by default in this fork (`ClickySettings.defaultSpeakReplies` is `false`): a spoken question streams its answer into the chat window without taking keyboard focus, then plays a sound. Speaking replies aloud is still available in Settings > Voice
 - **Routing**: `ResponseRouter` picks model, effort and screenshot size per question. "Auto" (default) uses Sonnet for everyday questions and Opus for math, numbers, code and "why" questions (Opus was far more reliable at mental arithmetic), with `xhigh` effort when the user asks for depth or about the open document
 - **Providers**: `AIProvider` lists Claude (working) and other AIs marked "coming soon"; new ones implement `AIProviderClient`
 - **Speech-to-text**: Apple `SFSpeechRecognizer` (`AppleSpeechTranscriptionProvider`), on-device by default
@@ -31,8 +33,9 @@ There is no server: no API keys, no proxy, no analytics. Everything runs on the 
 |------|---------|
 | `leanring_buddyApp.swift` | App entry, app delegate, legacy settings migration |
 | `CompanionManager.swift` | Central state: shortcuts, dictation, screenshot → Claude → TTS pipeline, pointing, text chat, prompts |
-| `ClaudeCodeCLI.swift` | Claude Code CLI client, warm process pool, errors, diagnostics |
+| `ClaudeCodeCLI.swift` | Claude Code CLI client, tool access modes, warm process pool, errors, diagnostics |
 | `AIProvider.swift` | Provider list, `AIProviderClient` protocol, per-provider model settings |
+| `BackgroundTasks.swift` | Hand-off detection, researcher prompt, progress wording, finished-task notification |
 | `ResponseRouter.swift` | Per-question model, effort and screenshot size (the "Auto" model) |
 | `ScreenContextReader.swift` | App name, window title, selected text and date sent with each question |
 | `ClickySettings.swift` | All user preferences (shortcuts, language, voice, screenshots, memory…) and sounds |

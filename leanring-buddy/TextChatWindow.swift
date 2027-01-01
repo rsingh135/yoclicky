@@ -21,6 +21,9 @@ struct TextChatMessage: Identifiable, Equatable {
     var text: String
     var isPending: Bool = false
     var isError: Bool = false
+    /// Set on the reply to a hand-off researched in the background. While that
+    /// task runs the message is pending and shows its progress.
+    var backgroundTaskIdentifier: UUID? = nil
 }
 
 /// Titled panels can become key, but a borderless-looking chat still needs to
@@ -184,21 +187,46 @@ struct TextChatView: View {
 
         return HStack {
             if isUser { Spacer(minLength: 40) }
-            Text(displayText)
-                .font(.system(size: 13))
-                .foregroundColor(isUser ? .white
-                                 : message.isError ? DS.Colors.destructiveText
-                                 : message.isPending && message.text.isEmpty ? DS.Colors.textTertiary
-                                 : DS.Colors.textPrimary)
-                .textSelection(.enabled)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .glassBackground(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous),
-                    tint: isUser ? DS.Glass.accentFill : nil
-                )
+            VStack(alignment: .leading, spacing: 6) {
+                messageText(message, displayText: displayText)
+                if message.isPending, let backgroundTaskIdentifier = message.backgroundTaskIdentifier {
+                    Button("Stop") {
+                        companionManager.stopBackgroundTask(backgroundTaskIdentifier: backgroundTaskIdentifier)
+                    }
+                    .buttonStyle(GlassButtonStyle())
+                    .help("Stop working on this task")
+                }
+            }
             if !isUser { Spacer(minLength: 40) }
         }
+    }
+
+    private func messageText(_ message: TextChatMessage, displayText: String) -> some View {
+        let isUser = message.role == .user
+        let isFinishedBackgroundTaskReport = message.backgroundTaskIdentifier != nil && !message.isPending && !message.isError
+
+        // Task reports cite their sources as markdown links, so those are made clickable.
+        return (isFinishedBackgroundTaskReport ? Text(Self.textWithClickableLinks(displayText)) : Text(displayText))
+            .font(.system(size: 13))
+            .foregroundColor(isUser ? .white
+                             : message.isError ? DS.Colors.destructiveText
+                             : message.isPending && message.text.isEmpty ? DS.Colors.textTertiary
+                             : DS.Colors.textPrimary)
+            .textSelection(.enabled)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .glassBackground(
+                RoundedRectangle(cornerRadius: 16, style: .continuous),
+                tint: isUser ? DS.Glass.accentFill : nil
+            )
+    }
+
+    /// Parses inline markdown (links, mainly) while keeping the report's line breaks.
+    private static func textWithClickableLinks(_ reportText: String) -> AttributedString {
+        let inlineMarkdownOptions = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        return (try? AttributedString(markdown: reportText, options: inlineMarkdownOptions)) ?? AttributedString(reportText)
     }
 
     private var inputRow: some View {

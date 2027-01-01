@@ -259,6 +259,8 @@ struct SettingsView: View {
     @AppStorage(ClickySettings.documentReadingKey) private var documentReadingEnabled = true
     @AppStorage(ClickySettings.appContextEnabledKey) private var appContextEnabled = true
     @AppStorage(ClickySettings.memoryEnabledKey) private var memoryEnabled = true
+    @AppStorage(ClickySettings.backgroundTasksEnabledKey) private var backgroundTasksEnabled = true
+    @State private var backgroundTaskReadableFolderPaths = ClickySettings.backgroundTaskReadableFolderPaths
     @ObservedObject private var memoryStore = MemoryStore.shared
 
     @State private var voicePreviewSpeaker = SystemTTSClient()
@@ -309,6 +311,7 @@ struct SettingsView: View {
                         claudeCodeStatusSection
                         aiSection
                         responsesSection
+                        backgroundTasksSection
                         customInstructionsSection
                     case .voice:
                         voiceSection
@@ -789,6 +792,86 @@ struct SettingsView: View {
         case .none:
             return "None: cheapest, but YoClicky can't see your screen or point at things."
         }
+    }
+
+    // MARK: Background tasks
+
+    private var backgroundTasksSection: some View {
+        settingsSection(title: "BACKGROUND TASKS") {
+            settingsRow(title: "Hand off tasks", subtitle: backgroundTasksEnabled
+                ? "On: say \"research…\", \"look into…\" or \"…in the background\" and YoClicky works on it with web search while you carry on, then pings you."
+                : "Off: every request gets a quick answer, without web search.") {
+                Toggle("", isOn: $backgroundTasksEnabled)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+            }
+
+            if backgroundTasksEnabled {
+                settingsRow(title: "Folders it can read", subtitle: backgroundTaskFoldersDescription) {
+                    Button("Add Folder…", action: chooseBackgroundTaskReadableFolders)
+                        .buttonStyle(GlassButtonStyle())
+                }
+
+                if !backgroundTaskReadableFolderPaths.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(backgroundTaskReadableFolderPaths, id: \.self) { readableFolderPath in
+                            HStack(spacing: 8) {
+                                Image(systemName: "folder")
+                                    .foregroundColor(DS.Colors.textTertiary)
+                                Text((readableFolderPath as NSString).abbreviatingWithTildeInPath)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(DS.Colors.textPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button(action: { removeBackgroundTaskReadableFolder(readableFolderPath) }) {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundColor(DS.Colors.textTertiary)
+                                }
+                                .buttonStyle(.plain)
+                                .pointerCursor()
+                                .help("Stop letting tasks read this folder")
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .glassCard()
+                }
+            }
+        }
+    }
+
+    private var backgroundTaskFoldersDescription: String {
+        switch backgroundTaskReadableFolderPaths.count {
+        case 0:
+            return "None: tasks can search the web but can't see any of your files."
+        case 1:
+            return "Tasks can read, but never change, the files in this folder."
+        default:
+            return "Tasks can read, but never change, the files in these \(backgroundTaskReadableFolderPaths.count) folders."
+        }
+    }
+
+    private func chooseBackgroundTaskReadableFolders() {
+        let folderPicker = NSOpenPanel()
+        folderPicker.canChooseDirectories = true
+        folderPicker.canChooseFiles = false
+        folderPicker.allowsMultipleSelection = true
+        folderPicker.prompt = "Allow Reading"
+        folderPicker.message = "Choose folders YoClicky's background tasks may read. They can never change files."
+        guard folderPicker.runModal() == .OK else { return }
+
+        for chosenFolderURL in folderPicker.urls where !backgroundTaskReadableFolderPaths.contains(chosenFolderURL.path) {
+            backgroundTaskReadableFolderPaths.append(chosenFolderURL.path)
+        }
+        ClickySettings.backgroundTaskReadableFolderPaths = backgroundTaskReadableFolderPaths
+    }
+
+    private func removeBackgroundTaskReadableFolder(_ readableFolderPath: String) {
+        backgroundTaskReadableFolderPaths.removeAll { $0 == readableFolderPath }
+        ClickySettings.backgroundTaskReadableFolderPaths = backgroundTaskReadableFolderPaths
     }
 
     private var customInstructionsSection: some View {

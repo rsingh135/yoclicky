@@ -89,6 +89,24 @@ enum ClaudeCodeError: LocalizedError {
     }
 }
 
+// MARK: - Tool access
+
+/// What a `claude` process may do besides answering.
+enum ClaudeCodeToolAccess: Equatable {
+    /// Pure chat, no tools at all. Used for every normal question.
+    case none
+    /// Search and read the web, and read (never change) files inside these
+    /// folders. Used for background tasks.
+    case webAndReadOnlyFiles(readableFolderPaths: [String])
+}
+
+/// One tool call Claude made while working, reported so the UI can show progress.
+struct ClaudeCodeToolUse: Sendable {
+    let toolName: String
+    /// The call's text arguments by name, for example "query" or "url".
+    let textInputs: [String: String]
+}
+
 // MARK: - Process launching and the warm spare
 
 /// One `claude -p` process waiting for (or handling) a single request.
@@ -102,12 +120,19 @@ final class ClaudeCodeProcess {
 
     /// - Parameter isSpare: spares start at lower CPU priority so their startup
     ///   never competes with speech playback or animations.
-    init(executablePath: String, model: String, effort: String, systemPrompt: String, isSpare: Bool = false) throws {
+    init(
+        executablePath: String,
+        model: String,
+        effort: String,
+        systemPrompt: String,
+        isSpare: Bool = false,
+        toolAccess: ClaudeCodeToolAccess = .none
+    ) throws {
         configurationKey = Self.configurationKey(model: model, effort: effort, systemPrompt: systemPrompt)
 
         process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
-        process.arguments = [
+        var processArguments = [
             "-p",
             "--input-format", "stream-json",
             "--output-format", "stream-json",
@@ -116,15 +141,35 @@ final class ClaudeCodeProcess {
             "--model", model,
             "--effort", effort,
             "--system-prompt", systemPrompt,
-            // Pure chat: no tools, no MCP servers, no user/project settings or
-            // hooks, and don't save these sessions to disk.
-            "--tools", "",
-            "--setting-sources", "",
+            // Never any MCP servers, and don't save these sessions to disk.
             "--strict-mcp-config",
             "--no-session-persistence"
         ]
-        // Run from a neutral directory so no project CLAUDE.md is picked up.
-        process.currentDirectoryURL = FileManager.default.temporaryDirectory
+        switch toolAccess {
+        case .none:
+            // Pure chat: no tools and no user/project settings or hooks.
+            processArguments += ["--tools", "", "--setting-sources", ""]
+            // Run from a neutral directory so no project CLAUDE.md is picked up.
+            process.currentDirectoryURL = FileManager.default.temporaryDirectory
+        case .webAndReadOnlyFiles(let readableFolderPaths):
+            // `--restricted` ignores user/project settings, removes everything that
+            // runs code, and confines the file tools to the working directory plus
+            // the `--add-dir` folders. `dontAsk` refuses any tool not allowed here,
+            // since nobody is there to answer a permission prompt.
+            let readOnlyResearchTools = "WebSearch,WebFetch,Read,Glob,Grep"
+            processArguments += [
+                "--restricted",
+                "--tools", readOnlyResearchTools,
+                "--allowedTools", readOnlyResearchTools,
+                "--permission-mode", "dontAsk"
+            ]
+            if !readableFolderPaths.isEmpty {
+                processArguments += ["--add-dir"] + readableFolderPaths
+            }
+            // The working directory is readable too, so it's an empty folder of our own.
+            process.currentDirectoryURL = try Self.emptyWorkingDirectoryForResearch()
+        }
+        process.arguments = processArguments
 
         // Force subscription auth: an API key in the environment would take precedence.
         var environment = ProcessInfo.processInfo.environment
@@ -144,6 +189,18 @@ final class ClaudeCodeProcess {
 
     static func configurationKey(model: String, effort: String, systemPrompt: String) -> String {
         "\(model)\n\(effort)\n\(systemPrompt)"
+    }
+
+    /// `~/Library/Application Support/YoClicky/BackgroundTaskWorkspace`, created if needed.
+    private static func emptyWorkingDirectoryForResearch() throws -> URL {
+        let applicationSupportDirectory = try FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+        )
+        let workingDirectory = applicationSupportDirectory
+            .appendingPathComponent("YoClicky", isDirectory: true)
+            .appendingPathComponent("BackgroundTaskWorkspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: true)
+        return workingDirectory
     }
 
     func terminate() {
@@ -247,8 +304,12 @@ class ClaudeCodeCLI {
     /// Off for one-off calls like the connection test.
     var usesWarmProcessPool = true
 
+    /// What the process may do besides answering. Anything other than `.none`
+    /// always gets its own fresh process, never a warm spare.
+    var toolAccess: ClaudeCodeToolAccess = .none
+
     /// A request fails if the CLI produces no output for this long.
-    static let inactivityTimeoutSeconds = 60
+    var inactivityTimeoutSeconds = 60
 
     init(model: String = "sonnet", effort: String = "high") {
         self.model = model
@@ -319,6 +380,26 @@ class ClaudeCodeCLI {
         userPrompt: String,
         onTextChunk: @MainActor @Sendable (String) -> Void
     ) async throws -> (text: String, duration: TimeInterval) {
+        try await analyzeImageStreaming(
+            images: images,
+            systemPrompt: systemPrompt,
+            conversationHistory: conversationHistory,
+            userPrompt: userPrompt,
+            onTextChunk: onTextChunk,
+            onToolUse: nil
+        )
+    }
+
+    /// Same request, also calling `onToolUse` for each tool call Claude makes
+    /// (only happens when `toolAccess` allows tools).
+    func analyzeImageStreaming(
+        images: [(data: Data, label: String)],
+        systemPrompt: String,
+        conversationHistory: [(userPlaceholder: String, assistantResponse: String)] = [],
+        userPrompt: String,
+        onTextChunk: @MainActor @Sendable (String) -> Void,
+        onToolUse: (@MainActor @Sendable (ClaudeCodeToolUse) -> Void)?
+    ) async throws -> (text: String, duration: TimeInterval) {
         let startTime = Date()
 
         guard let claudeExecutablePath = Self.locateClaudeExecutable() else {
@@ -334,7 +415,7 @@ class ClaudeCodeCLI {
             let progress = ResponseProgress()
             do {
                 let claudeProcess: ClaudeCodeProcess
-                if usesWarmProcessPool {
+                if usesWarmProcessPool && toolAccess == .none {
                     claudeProcess = try ClaudeCodeProcessPool.shared.takeProcess(
                         executablePath: claudeExecutablePath,
                         model: cliModelAlias,
@@ -346,7 +427,8 @@ class ClaudeCodeCLI {
                         executablePath: claudeExecutablePath,
                         model: cliModelAlias,
                         effort: effort,
-                        systemPrompt: systemPrompt
+                        systemPrompt: systemPrompt,
+                        toolAccess: toolAccess
                     )
                 }
 
@@ -357,7 +439,8 @@ class ClaudeCodeCLI {
                         on: claudeProcess,
                         inputData: inputData,
                         progress: progress,
-                        onTextChunk: escapableOnTextChunk
+                        onTextChunk: escapableOnTextChunk,
+                        onToolUse: onToolUse
                     )
                 }
                 let duration = Date().timeIntervalSince(startTime)
@@ -450,8 +533,10 @@ class ClaudeCodeCLI {
         on claudeProcess: ClaudeCodeProcess,
         inputData: Data,
         progress: ResponseProgress,
-        onTextChunk: @escaping @MainActor @Sendable (String) -> Void
+        onTextChunk: @escaping @MainActor @Sendable (String) -> Void,
+        onToolUse: (@MainActor @Sendable (ClaudeCodeToolUse) -> Void)?
     ) async throws -> String {
+        let inactivityTimeoutSeconds = self.inactivityTimeoutSeconds
         // Write the request on a background queue; large screenshots can exceed
         // the pipe buffer, so this must not block the stdout reader below.
         DispatchQueue.global(qos: .userInitiated).async {
@@ -462,14 +547,19 @@ class ClaudeCodeCLI {
 
         return try await withThrowingTaskGroup(of: String.self) { taskGroup in
             taskGroup.addTask {
-                try await self.readResponse(from: claudeProcess, progress: progress, onTextChunk: onTextChunk)
+                try await self.readResponse(
+                    from: claudeProcess,
+                    progress: progress,
+                    onTextChunk: onTextChunk,
+                    onToolUse: onToolUse
+                )
             }
             taskGroup.addTask {
                 while true {
                     try await Task.sleep(nanoseconds: 1_000_000_000)
-                    if progress.secondsSinceLastActivity > TimeInterval(Self.inactivityTimeoutSeconds) {
+                    if progress.secondsSinceLastActivity > TimeInterval(inactivityTimeoutSeconds) {
                         claudeProcess.terminate()
-                        throw ClaudeCodeError.timedOut(seconds: Self.inactivityTimeoutSeconds)
+                        throw ClaudeCodeError.timedOut(seconds: inactivityTimeoutSeconds)
                     }
                 }
             }
@@ -485,7 +575,8 @@ class ClaudeCodeCLI {
     private func readResponse(
         from claudeProcess: ClaudeCodeProcess,
         progress: ResponseProgress,
-        onTextChunk: @escaping @MainActor @Sendable (String) -> Void
+        onTextChunk: @escaping @MainActor @Sendable (String) -> Void,
+        onToolUse: (@MainActor @Sendable (ClaudeCodeToolUse) -> Void)?
     ) async throws -> String {
         var accumulatedResponseText = ""
         var finalResultText: String?
@@ -516,6 +607,20 @@ class ClaudeCodeCLI {
                     progress.recordActivity(receivedText: true)
                     let currentAccumulatedText = accumulatedResponseText
                     await onTextChunk(currentAccumulatedText)
+                } else if eventType == "assistant",
+                          let onToolUse,
+                          let assistantMessage = event["message"] as? [String: Any],
+                          let contentBlocks = assistantMessage["content"] as? [[String: Any]] {
+                    // A finished assistant turn. Report its tool calls so the UI can show progress.
+                    for contentBlock in contentBlocks where (contentBlock["type"] as? String) == "tool_use" {
+                        guard let toolName = contentBlock["name"] as? String else { continue }
+                        let toolInput = contentBlock["input"] as? [String: Any] ?? [:]
+                        let toolUse = ClaudeCodeToolUse(
+                            toolName: toolName,
+                            textInputs: toolInput.compactMapValues { $0 as? String }
+                        )
+                        await onToolUse(toolUse)
+                    }
                 } else if eventType == "result" {
                     if let usage = event["usage"] as? [String: Any] {
                         let inputTokens = usage["input_tokens"] as? Int ?? 0
